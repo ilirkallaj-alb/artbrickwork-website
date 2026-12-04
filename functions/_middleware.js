@@ -36,12 +36,7 @@ function brand(res, p) {
     element(el) { el.replace('<img class="logo-mark" src="/assets/img/logo-badge.png" alt="" width="52" height="52" style="width:52px;height:52px;border-radius:10px">', { html: true }); },
   });
   if (p === '/' || p === '/index.html') {
-    // the owner's full logo, shown big on the homepage (right of the text; above it on phones)
-    rw = rw.on('head', {
-      element(el) { el.append(`<style>.hero .container{display:flex;align-items:center;justify-content:space-between;gap:48px}.hero-content{flex:1 1 auto}.hero-logo{flex:0 0 auto;width:min(40%,500px)}.hero-logo img{display:block;width:100%;height:auto;border-radius:18px;box-shadow:0 24px 60px rgba(0,0,0,.55);border:1px solid rgba(255,255,255,.08)}@media(max-width:900px){.hero .container{flex-direction:column;align-items:flex-start;gap:0}.hero-logo{order:-1;width:min(100%,420px);margin-top:28px}.hero-content{padding-top:24px}}</style>`, { html: true }); },
-    }).on('section.hero .hero-content', {
-      element(el) { el.after('<div class="hero-logo"><img src="/assets/img/logo-full.jpg" srcset="/assets/img/logo-full-sm.jpg 600w, /assets/img/logo-full.jpg 1000w" sizes="(max-width:900px) 420px, 500px" width="1000" height="686" alt="Art Brickwork – since 2006 – 07853 689480 – artbrickwork@hotmail.com" fetchpriority="high"></div>', { html: true }); },
-    }).on('section.hero img.bg', {
+    rw = rw.on('section.hero img.bg', {
       element(el) {
         el.setAttribute('src', '/assets/img/hero-home.jpg');
         el.setAttribute('srcset', '/assets/img/hero-home-sm.jpg 900w, /assets/img/hero-home.jpg 1600w');
