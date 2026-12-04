@@ -197,7 +197,7 @@ async function gallery(ctx) {
     html = html.replace(new RegExp(`<figure[^>]*>(?:(?!</figure>)[\\s\\S])*?data-full="${s}"[\\s\\S]*?</figure>`, 'g'), '');
   }
   const photos = items.filter(i => i.type === 'image'), videos = items.filter(i => i.type === 'video');
-  const fig = i => `<figure data-cat="${esc(i.cat)}" class="reveal"><img src="/media/${i.id}${i.sm ? '-sm' : ''}" data-full="/media/${i.id}" alt="${esc((i.title || CATS[i.cat] || 'Brickwork') + ' by Art Brickwork Ltd')}" loading="lazy"${i.w ? ` width="${i.w}" height="${i.h}"` : ''}><figcaption>${esc(i.title || CATS[i.cat])}<small>${esc(CATS[i.cat] || '')}</small></figcaption></figure>`;
+  const fig = i => `<figure data-cat="${esc(i.cat)}" class="reveal"><img src="/media/${i.id}${i.sm ? '-sm' : ''}" data-full="/media/${i.id}" alt="${esc((i.title || CATS[i.cat] || 'Brickwork') + ' by Art Brickwork Ltd')}" loading="lazy"><figcaption>${esc(i.title || CATS[i.cat])}<small>${esc(CATS[i.cat] || '')}</small></figcaption></figure>`;
   if (photos.length) html = html.replace('<div class="gallery">', '<div class="gallery">' + photos.map(fig).join(''));
   if (videos.length) {
     const vs = `<section class="section"><div class="container"><div class="section-head"><span class="eyebrow">Videos</span><h2>Our work on video</h2></div>
@@ -247,7 +247,7 @@ button:disabled{opacity:.6;cursor:wait}
 const $=s=>document.querySelector(s), app=$('#app');
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const MSG={wrong_login:'Wrong email or password.',too_many_attempts:'Too many attempts. Try again in 15 minutes.',invalid_setup_link:'This setup link is not valid or was already used.',weak_password:'Password must be at least 10 characters.',invalid_email:'Please enter a valid email.',file_too_big:'File is too big (photos max 8 MB, videos max 24 MB).',video_format:'Video must be MP4, WebM or MOV.',unsupported_file:'Only photos and videos can be uploaded.',storage_not_connected:'Storage is not connected yet.',login_required:'Please log in again.'};
-async function api(p,o={}){const r=await fetch('/api/admin'+p,{method:o.method||(o.body?'POST':'GET'),headers:{'x-abw':'1',...(o.json!==undefined?{'content-type':'application/json'}:{})},body:o.json!==undefined?JSON.stringify(o.json):o.body,credentials:'same-origin'});
+async function api(p,o={}){const r=await fetch('/api/admin'+p,{method:o.method||((o.body||o.json!==undefined)?'POST':'GET'),headers:{'x-abw':'1',...(o.json!==undefined?{'content-type':'application/json'}:{})},body:o.json!==undefined?JSON.stringify(o.json):o.body,credentials:'same-origin'});
  const d=await r.json().catch(()=>({}));if(!r.ok){const e=new Error(MSG[d.error]||d.error||('Error '+r.status));e.code=d.error;throw e}return d}
 async function start(){
  const st=await api('/status');const setup=(location.hash.match(/setup=([0-9a-f]+)/)||[])[1];
