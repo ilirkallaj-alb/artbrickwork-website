@@ -19,13 +19,33 @@ export async function onRequest(ctx) {
     if (p === '/admin' || p === '/admin/') return adminPage();
     if (p.startsWith('/api/admin/')) return await api(ctx, url);
     if (p.startsWith('/media/')) return await media(ctx, p.slice(7));
-    if (p === '/our-work' || p === '/our-work/' || p === '/our-work.html') return await gallery(ctx);
+    if (p === '/our-work' || p === '/our-work/' || p === '/our-work.html') return brand(await gallery(ctx), p);
   } catch (e) {
     if (e instanceof Response) return e;
     console.error(e);
     return json({ error: 'server_error' }, 500);
   }
-  return ctx.next();
+  return brand(await ctx.next(), p);
+}
+
+// New logo in the header/footer and the new homepage photo, applied to every HTML page.
+// (New file names so browsers that cached the old photo still get the new one.)
+function brand(res, p) {
+  if (!(res.headers.get('content-type') || '').includes('text/html')) return res;
+  let rw = new HTMLRewriter().on('svg.logo-mark', {
+    element(el) { el.replace('<img class="logo-mark" src="/assets/img/logo-mark.svg" alt="" width="42" height="42" style="width:46px;height:46px">', { html: true }); },
+  });
+  if (p === '/' || p === '/index.html') {
+    rw = rw.on('section.hero img.bg', {
+      element(el) {
+        el.setAttribute('src', '/assets/img/hero-home.jpg');
+        el.setAttribute('srcset', '/assets/img/hero-home-sm.jpg 900w, /assets/img/hero-home.jpg 1600w');
+        el.setAttribute('width', '1600'); el.setAttribute('height', '1200');
+        el.setAttribute('alt', 'Red brick driveway walls and piers built by Art Brickwork Ltd');
+      },
+    });
+  }
+  return rw.transform(res);
 }
 
 /* ---------------------------------------------------------------- helpers */
