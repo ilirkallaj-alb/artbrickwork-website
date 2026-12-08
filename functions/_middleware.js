@@ -162,6 +162,10 @@ async function api(ctx, url) {
         group: f.shared ? f.region : f.section ? f.section.title : 'Other',
         value: (saved.edit && saved.edit[f.key]) || f.text,
         add: (saved.add && saved.add[f.key]) || '', canAdd: f.after !== null,
+        canHide: !!f.hide, hidden: !!(saved.hide && saved.hide.includes(f.key)),
+        list: f.list ? f.list.key : '', items: (f.list && saved.items && saved.items[f.list.key]) || '',
+        section: !f.shared && f.section && f.section.key && !f.section.keep ? f.section.key : '',
+        sectionHidden: !!(f.section && saved.hideSections && saved.hideSections.includes(f.section.key)),
       })),
     });
   }
@@ -170,7 +174,18 @@ async function api(ctx, url) {
     const page = String(b.page || '');
     const fields = new Map((await textFields(ctx, page)).map(f => [f.key, f]));
     const saved = await kvJson(env, 'text:' + page, {});
-    const edit = { ...saved.edit }, add = { ...saved.add };
+    const edit = { ...saved.edit }, add = { ...saved.add }, items = { ...saved.items };
+    const hide = new Set(saved.hide), hideSections = new Set(saved.hideSections);
+    const all = [...fields.values()];
+    for (const [key, v] of Object.entries(b.lists || {})) {
+      if (!all.some(f => f.list && f.list.key === key)) fail(409, 'text_changed');
+      const rows = String(v ?? '').replace(/\r/g, '').trim().slice(0, 2000);
+      if (rows) items[key] = rows; else delete items[key];
+    }
+    for (const [key, off] of Object.entries(b.sections || {})) {
+      if (!all.some(f => f.section && f.section.key === key && !f.section.keep)) fail(409, 'text_changed');
+      if (off) hideSections.add(key); else hideSections.delete(key);
+    }
     for (const [key, v] of Object.entries(b.values || {})) {
       const f = fields.get(key);
       if (!f) fail(409, 'text_changed');
@@ -178,8 +193,10 @@ async function api(ctx, url) {
       if (!value || value === f.text) delete edit[key]; else edit[key] = value;
       const extra = String(v.add ?? '').replace(/\r/g, '').trim().slice(0, 5000);
       if (!extra || f.after === null) delete add[key]; else add[key] = extra;
+      if (v.hidden && f.hide) hide.add(key); else hide.delete(key);
     }
-    if (Object.keys(edit).length || Object.keys(add).length) await env.MEDIA.put('text:' + page, JSON.stringify({ edit, add }));
+    const store = { edit, add, items, hide: [...hide], hideSections: [...hideSections] };
+    if (Object.values(store).some(x => Object.keys(x).length)) await env.MEDIA.put('text:' + page, JSON.stringify(store));
     else await env.MEDIA.delete('text:' + page);
     return json({ ok: true });
   }
@@ -350,7 +367,7 @@ button:disabled{opacity:.6;cursor:wait}
 .tabs{max-width:1100px;margin:18px auto 0;padding:0 16px;display:flex;gap:8px}.tabs[hidden]{display:none}.tabs button{background:#efe6de;color:#2a211c}.tabs button.on{background:#a8432a;color:#fff}
 textarea{width:100%;padding:12px;border:1px solid #d9cfc6;border-radius:10px;font:inherit;background:#fff;resize:vertical}
 .tf{border-top:1px solid #efe6de;padding:12px 0}.tf label{margin-top:0}.tf textarea.changed{border-color:#a8432a;background:#fff8f4}
-.tf .acts{display:flex;gap:14px;flex-wrap:wrap;margin-top:6px}button.link{background:none;color:#a8432a;padding:0;font-size:13px;text-decoration:underline}
+.tf .acts{display:flex;gap:14px;flex-wrap:wrap;margin-top:6px}.tf.off .val,.card.off .tf{opacity:.45}.state{color:#b3261e;font-weight:600;font-size:13px}.secbar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:10px}button.link{background:none;color:#a8432a;padding:0;font-size:13px;text-decoration:underline}
 .savebar{position:sticky;bottom:0;background:#fff;border-radius:14px;box-shadow:0 -2px 14px #0000001f;padding:12px 16px;display:flex;gap:14px;align-items:center;flex-wrap:wrap}
 .logobox{width:104px;height:104px;object-fit:contain;border-radius:20px;border:1px solid #d9cfc6;background:#fff}
 </style></head><body><header><b>Art Brickwork · Admin</b><span id="hd"></span></header><nav class="tabs" id="tabs" hidden><button data-tab="photos" class="on">Photos</button><button data-tab="text">Text</button><button data-tab="logo">Logo</button></nav><main id="app"><p class="muted">Loading…</p></main>
@@ -414,22 +431,28 @@ const KIND={h1:'Main heading',h2:'Heading',h3:'Small heading',h4:'Small heading'
 async function textView(page,note){
  const d=await api('/text?page='+encodeURIComponent(page));textPage=page;setTab('text');
  const opts=Object.entries(d.pages).map(([k,v])=>'<option value="'+esc(k)+'"'+(k===page?' selected':'')+'>'+esc(v)+'</option>').join('');
- const groups=[];d.fields.forEach((f,i)=>{let g=groups[groups.length-1];if(!g||g.name!==f.group){g={name:f.group,html:''};groups.push(g)}
-  g.html+='<div class="tf" data-i="'+i+'"><label>'+esc(KIND[f.tag]||'Text')+'<textarea class="val'+(f.value!==f.original?' changed':'')+'" lang="en-GB" spellcheck="true" maxlength="2000" rows="'+Math.min(6,Math.ceil((f.value.length+1)/80))+'">'+esc(f.value)+'</textarea></label>'
-  +'<div class="acts"><button type="button" class="link restore"'+(f.value===f.original?' hidden':'')+'>Restore original</button>'+(f.canAdd?'<button type="button" class="link more"'+(f.add?' hidden':'')+'>+ Add paragraph below</button>':'')+'</div>'
-  +(f.canAdd?'<label class="extra"'+(f.add?'':' hidden')+'>Added paragraph (leave a blank line to start another; clear the box to remove)<textarea class="add" lang="en-GB" spellcheck="true" maxlength="5000" rows="3">'+esc(f.add)+'</textarea></label>':'')+'</div>'});
+ const groups=[];d.fields.forEach((f,i)=>{let g=groups[groups.length-1];if(!g||g.name!==f.group){g={name:f.group,section:f.section,off:f.sectionHidden,html:''};groups.push(g)}
+  g.html+='<div class="tf'+(f.hidden?' off':'')+'" data-i="'+i+'"><label>'+esc(KIND[f.tag]||'Text')+'<textarea class="val'+(f.value!==f.original?' changed':'')+'" lang="en-GB" spellcheck="true" maxlength="2000" rows="'+Math.min(6,Math.ceil((f.value.length+1)/80))+'">'+esc(f.value)+'</textarea></label>'
+  +'<div class="acts"><button type="button" class="link restore"'+(f.value===f.original?' hidden':'')+'>Restore original</button>'+(f.canAdd?'<button type="button" class="link more"'+(f.add?' hidden':'')+'>+ Add paragraph below</button>':'')+(f.canHide?'<button type="button" class="link hide">'+(f.hidden?'Show again':'Hide')+'</button><span class="state"'+(f.hidden?'':' hidden')+'>Hidden on website</span>':'')+'</div>'
+  +(f.canAdd?'<label class="extra"'+(f.add?'':' hidden')+'>Added paragraph (leave a blank line to start another; clear the box to remove)<textarea class="add" lang="en-GB" spellcheck="true" maxlength="5000" rows="3">'+esc(f.add)+'</textarea></label>':'')+'</div>'
+  +(f.list?'<div class="tf lt" data-list="'+f.list+'"><button type="button" class="link additem"'+(f.items?' hidden':'')+'>+ Add item to this list</button><label class="extra"'+(f.items?'':' hidden')+'>New list items, one per line (clear the box to remove them)<textarea class="items" lang="en-GB" spellcheck="true" maxlength="2000" rows="3">'+esc(f.items)+'</textarea></label></div>':'')});
  app.innerHTML='<div class="card"><h2>Edit website text</h2><label>Page<select id="page">'+opts+'</select></label><p class="muted">Change the wording, then press Save. Changes can take about a minute to appear on the website.</p></div>'
-  +groups.map(g=>'<div class="card"><h2>'+esc(g.name)+'</h2>'+g.html+'</div>').join('')
+  +groups.map(g=>'<div class="card'+(g.off?' off':'')+'"><h2>'+esc(g.name)+'</h2>'+(g.section?'<div class="secbar"><button type="button" class="ghost sec" data-sec="'+g.section+'" data-off="'+(g.off?1:0)+'">'+(g.off?'Show section':'Hide section')+'</button><span class="state"'+(g.off?'':' hidden')+'>This section is hidden on the website</span></div>':'')+g.html+'</div>').join('')
   +'<div class="savebar"><button id="save" disabled>Save changes</button><a href="'+(page==='shared'?'/':page)+'" target="_blank">View page ↗</a><span id="msg" class="ok">'+esc(note||'')+'</span></div>';
- const changed=new Set(),touch=box=>{changed.add(+box.dataset.i);dirty=true;$('#save').disabled=false;$('#msg').textContent=''};
+ const changed=new Set(),lists={},sections={},mark=()=>{dirty=true;$('#save').disabled=false;$('#msg').textContent=''},touch=box=>{changed.add(+box.dataset.i);mark()};
  $('#page').onchange=e=>{if(!leave()){e.target.value=page;return}dirty=false;textView(e.target.value).catch(showError)};
- document.querySelectorAll('.tf').forEach(box=>{const f=d.fields[+box.dataset.i],val=box.querySelector('.val'),restore=box.querySelector('.restore'),more=box.querySelector('.more');
+ document.querySelectorAll('.lt').forEach(box=>{const b=box.querySelector('.additem'),area=box.querySelector('.items');
+  b.onclick=()=>{b.hidden=true;box.querySelector('.extra').hidden=false;area.focus()};
+  area.oninput=()=>{lists[box.dataset.list]=area.value;mark()}});
+ document.querySelectorAll('.sec').forEach(b=>b.onclick=()=>{const off=b.dataset.off!=='1';b.dataset.off=off?1:0;b.textContent=off?'Show section':'Hide section';b.nextElementSibling.hidden=!off;b.closest('.card').classList.toggle('off',off);sections[b.dataset.sec]=off;mark()});
+ document.querySelectorAll('.tf[data-i]').forEach(box=>{const f=d.fields[+box.dataset.i],val=box.querySelector('.val'),restore=box.querySelector('.restore'),more=box.querySelector('.more'),hide=box.querySelector('.hide');
+  if(hide)hide.onclick=()=>{const off=box.classList.toggle('off');hide.textContent=off?'Show again':'Hide';box.querySelector('.state').hidden=!off;touch(box)};
   box.oninput=()=>{touch(box);restore.hidden=val.value===f.original;val.classList.toggle('changed',val.value!==f.original)};
   restore.onclick=()=>{val.value=f.original;box.oninput()};
   if(more)more.onclick=()=>{more.hidden=true;const x=box.querySelector('.extra');x.hidden=false;x.querySelector('textarea').focus()}});
- $('#save').onclick=async()=>{const values={};changed.forEach(i=>{const box=document.querySelector('.tf[data-i="'+i+'"]'),a=box.querySelector('.add');values[d.fields[i].key]={value:box.querySelector('.val').value,add:a?a.value:''}});
+ $('#save').onclick=async()=>{const values={};changed.forEach(i=>{const box=document.querySelector('.tf[data-i="'+i+'"]'),a=box.querySelector('.add');values[d.fields[i].key]={value:box.querySelector('.val').value,add:a?a.value:'',hidden:box.classList.contains('off')}});
   const b=$('#save'),msg=$('#msg');b.disabled=true;msg.className='muted';msg.textContent='Saving…';
-  try{await api('/text',{json:{page,values}});dirty=false;changed.clear();msg.className='ok';msg.textContent='Saved. It can take about a minute to appear on the website.'}
+  try{await api('/text',{json:{page,values,lists,sections}});dirty=false;changed.clear();msg.className='ok';msg.textContent='Saved. It can take about a minute to appear on the website.'}
   catch(x){b.disabled=false;msg.className='err';msg.textContent=x.message}};
 }
 async function logoView(note){

@@ -55,6 +55,8 @@ export function scan(html) {
         for (let i = stack.length - 1; i >= 0; i--) {
           if (stack[i].name !== name) continue;
           for (const f of stack[i].fields) f.after = at + t.length;
+          stack[i].closeStart = at;
+          stack[i].end = at + t.length;
           if (section && stack[i].section === section) section = null;
           stack.length = i;
           break;
@@ -68,13 +70,17 @@ export function scan(html) {
       }
       if (VOID.has(name) || t.endsWith('/>')) continue;
       const parent = stack[stack.length - 1];
+      const cls = (attr(t, 'class') || '').split(/\s+/);
+      // rows made of boxes (like the contact details) and the main sections holding the form or gallery cannot be hidden
+      if (name === 'div') for (const n of stack) if (n.name === 'li') n.boxed = true;
+      if (section && (name === 'form' || (cls.includes('gallery') && !cls.includes('preview')))) section.keep = true;
       const node = {
-        name, fields: [],
+        name, fields: [], start: at, ticks: name === 'ul' && cls.includes('ticks'),
         locked: !!(parent && parent.locked) || locks(name, t),
         region: (parent && parent.region) || regionOf(name, t),
       };
       if (name === 'section' && !section) {
-        section = node.section = { title: '', cls: attr(t, 'class') || '' };
+        section = node.section = { title: '', cls: attr(t, 'class') || '', node };
         sections.push(section);
       }
       stack.push(node);
@@ -90,8 +96,14 @@ export function scan(html) {
     const base = (shared ? 's' : 'p') + hash(raw);
     seen[base] = (seen[base] ?? -1) + 1;
     const start = at + t.indexOf(raw);
-    const field = { key: base + '-' + seen[base], text, start, end: start + raw.length, tag: top.name, shared, region: top.region, section, after: null };
+    const field = { key: base + '-' + seen[base], text, start, end: start + raw.length, tag: top.name, shared, region: top.region, section, after: null, hide: null, list: null };
     fields.push(field);
+    if (section && !section.first) section.first = raw;
+    // what "Hide" removes: the whole question, or the paragraph, heading or list row
+    const question = stack.find(n => n.name === 'details');
+    field.hideNode = question ? (stack.some(n => n.name === 'summary') ? question : null)
+      : [...stack].reverse().find(n => /^(p|h1|h2|h3|h4|li)$/.test(n.name)) || null;
+    field.listNode = stack.find(n => n.ticks) || null;
     // new paragraphs can be placed after a paragraph or a heading
     const block = [...stack].reverse().find(n => /^(p|h1|h2|h3)$/.test(n.name));
     if (block && !shared) block.fields.push(field);
@@ -102,15 +114,36 @@ export function scan(html) {
   const last = new Map();
   for (const f of fields) if (f.after !== null) last.set(f.after, f);
   for (const f of fields) if (f.after !== null && last.get(f.after) !== f) f.after = null;
+  // one "Hide" per element (on its first text), one "Add item" per tick list (on its last text)
+  const hidden = new Set(), lists = new Map();
+  for (const f of fields) {
+    const n = f.hideNode;
+    if (n && n.end && !n.boxed && !hidden.has(n)) { hidden.add(n); f.hide = [n.start, n.end]; }
+    if (f.listNode && f.listNode.end) {
+      const l = lists.get(f.listNode);
+      if (l) l.last = f; else lists.set(f.listNode, { first: f, last: f });
+    }
+  }
+  for (const [node, l] of lists) l.last.list = { key: 'u' + l.first.key, at: node.closeStart };
+  const used = {};
+  for (const s of sections) {
+    if (!s.first || !s.node.end) continue;
+    const base = 'x' + hash(s.cls + '|' + s.first);
+    used[base] = (used[base] ?? -1) + 1;
+    s.key = base + '-' + used[base];
+    s.range = [s.node.start, s.node.end];
+  }
   return fields;
 }
 
 const paragraphs = s => String(s).split(/\n\s*\n/).map(x => x.trim()).filter(Boolean)
   .map(x => '\n<p>' + escapeHtml(x).replace(/\n/g, '<br>') + '</p>').join('');
 
-// page and shared are { edit: {key: text}, add: {key: text} }
+const listItems = s => String(s).split('\n').map(x => x.trim()).filter(Boolean).map(x => '<li>' + escapeHtml(x) + '</li>').join('');
+
+// page and shared are { edit: {key: text}, add: {key: text}, items: {listKey: text}, hide: [key], hideSections: [key] }
 export function applyText(html, page, shared) {
-  const changes = [];
+  const changes = [], removed = new Map();
   for (const f of scan(html)) {
     const store = f.shared ? shared : page;
     if (!store) continue;
@@ -118,8 +151,17 @@ export function applyText(html, page, shared) {
     if (value) changes.push([f.start, f.end, escapeHtml(value)]);
     const extra = f.after !== null && store.add && store.add[f.key];
     if (extra) changes.push([f.after, f.after, paragraphs(extra)]);
+    const more = f.list && store.items && store.items[f.list.key];
+    if (more) changes.push([f.list.at, f.list.at, listItems(more)]);
+    if (f.hide && store.hide && store.hide.includes(f.key)) removed.set(f.hide[0], f.hide);
+    const s = f.section;
+    if (!f.shared && s && s.key && !s.keep && store.hideSections && store.hideSections.includes(s.key)) removed.set(s.range[0], s.range);
   }
-  changes.sort((a, b) => b[0] - a[0] || b[1] - a[1]);
-  for (const [start, end, value] of changes) html = html.slice(0, start) + value + html.slice(end);
+  // drop hidden blocks, together with any change that falls inside them
+  const cuts = [...removed.values()].filter(([a, b]) => ![...removed.values()].some(([c, d]) => c < a && d >= b));
+  const inside = ([a]) => cuts.some(([c, d]) => a > c && a < d);
+  const all = [...changes.filter(x => !inside(x)), ...cuts.map(([a, b]) => [a, b, ''])];
+  all.sort((a, b) => b[0] - a[0] || b[1] - a[1]);
+  for (const [start, end, value] of all) html = html.slice(0, start) + value + html.slice(end);
   return html;
 }
