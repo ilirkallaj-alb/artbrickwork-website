@@ -6,7 +6,11 @@
 //   items          [{id,type,cat,title,w,h,mime,size,at}]  uploaded photos/videos, newest first
 //   hidden         ["/assets/img/proj-01.jpg"]   original gallery photos hidden by the admin
 //   f:<id>, f:<id>-sm                             file bytes
-// Everything else is passed through to the static site untouched.
+//   text:<page>, text:shared  {edit:{key:text}, add:{key:text}}  wording changed by the admin
+//   logo           <id>                          replacement logo (absent = original logo)
+// With no saved text or logo, pages are served as before.
+
+import { PAGES, scan, applyText } from './_text.js';
 
 const CATS = { ext: 'Extensions', new: 'New Build', wall: 'Walls', garden: 'Garden & Patios' };
 const MAX_IMAGE = 8 * 1024 * 1024, MAX_VIDEO = 24 * 1024 * 1024, ITER = 100000;
@@ -19,21 +23,49 @@ export async function onRequest(ctx) {
     if (p === '/admin' || p === '/admin/') return adminPage();
     if (p.startsWith('/api/admin/')) return await api(ctx, url);
     if (p.startsWith('/media/')) return await media(ctx, p.slice(7));
-    if (p === '/our-work' || p === '/our-work/' || p === '/our-work.html') return brand(await gallery(ctx), p);
+    if (p === '/our-work' || p === '/our-work/' || p === '/our-work.html') return await brand(ctx, await gallery(ctx, await withText(ctx, await ctx.next(), p)), p);
   } catch (e) {
     if (e instanceof Response) return e;
     console.error(e);
     return json({ error: 'server_error' }, 500);
   }
-  return brand(await ctx.next(), p);
+  return brand(ctx, await withText(ctx, await ctx.next(), p), p);
+}
+
+const isHtml = res => (res.headers.get('content-type') || '').includes('text/html');
+function pageOf(p, status) {
+  if (status === 404) return '/404';
+  const x = p.replace(/\.html$/, '').replace(/\/index$/, '/').replace(/(.)\/$/, '$1');
+  return x || '/';
+}
+
+// Puts the admin's saved wording into the page. If anything goes wrong the original page is served.
+async function withText(ctx, res, p) {
+  if (!ctx.env.MEDIA || ctx.request.method !== 'GET' || (res.status !== 200 && res.status !== 404) || !isHtml(res)) return res;
+  let page, shared;
+  try {
+    const key = pageOf(p, res.status);
+    [page, shared] = await Promise.all([PAGES[key] ? kvJson(ctx.env, 'text:' + key, null) : null, kvJson(ctx.env, 'text:shared', null)]);
+  } catch (e) { console.error(e); return res; }
+  if (!page && !shared) return res;
+  let html = await res.text();
+  try { html = applyText(html, page, shared); } catch (e) { console.error(e); }
+  const h = new Headers(res.headers);
+  h.delete('content-length'); h.delete('etag');
+  h.set('cache-control', 'public, max-age=0, must-revalidate');
+  return new Response(html, { status: res.status, headers: h });
 }
 
 // New logo in the header/footer and the new homepage photo, applied to every HTML page.
 // (New file names so browsers that cached the old photo still get the new one.)
-function brand(res, p) {
-  if (!(res.headers.get('content-type') || '').includes('text/html')) return res;
+async function brand(ctx, res, p) {
+  if (!isHtml(res)) return res;
+  let logo = null;
+  try { if (ctx.env.MEDIA) logo = await ctx.env.MEDIA.get('logo'); } catch (e) { console.error(e); }
+  const custom = logo && /^[0-9a-f-]{36}$/.test(logo);
+  const img = `<img class="logo-mark" src="${custom ? '/media/' + logo : '/assets/img/logo-badge.png'}" alt="" width="52" height="52" style="width:52px;height:52px;border-radius:10px${custom ? ';object-fit:contain' : ''}">`;
   let rw = new HTMLRewriter().on('svg.logo-mark', {
-    element(el) { el.replace('<img class="logo-mark" src="/assets/img/logo-badge.png" alt="" width="52" height="52" style="width:52px;height:52px;border-radius:10px">', { html: true }); },
+    element(el) { el.replace(img, { html: true }); },
   });
   if (p === '/' || p === '/index.html') {
     rw = rw.on('section.hero img.bg', {
@@ -120,6 +152,54 @@ async function api(ctx, url) {
 
   if (!(await authed(req, env))) fail(401, 'login_required');
 
+  if (path === '/text' && m === 'GET') {
+    const page = url.searchParams.get('page') || '/';
+    const [fields, saved] = await Promise.all([textFields(ctx, page), kvJson(env, 'text:' + page, {})]);
+    return json({
+      pages: { ...PAGES, shared: 'Header & footer (all pages)' },
+      fields: fields.map(f => ({
+        key: f.key, original: f.text, tag: f.tag,
+        group: f.shared ? f.region : f.section ? f.section.title : 'Other',
+        value: (saved.edit && saved.edit[f.key]) || f.text,
+        add: (saved.add && saved.add[f.key]) || '', canAdd: f.after !== null,
+      })),
+    });
+  }
+  if (path === '/text' && m === 'POST') {
+    const b = await req.json().catch(() => ({}));
+    const page = String(b.page || '');
+    const fields = new Map((await textFields(ctx, page)).map(f => [f.key, f]));
+    const saved = await kvJson(env, 'text:' + page, {});
+    const edit = { ...saved.edit }, add = { ...saved.add };
+    for (const [key, v] of Object.entries(b.values || {})) {
+      const f = fields.get(key);
+      if (!f) fail(409, 'text_changed');
+      const value = String(v.value ?? '').replace(/\s+/g, ' ').trim().slice(0, 2000);
+      if (!value || value === f.text) delete edit[key]; else edit[key] = value;
+      const extra = String(v.add ?? '').replace(/\r/g, '').trim().slice(0, 5000);
+      if (!extra || f.after === null) delete add[key]; else add[key] = extra;
+    }
+    if (Object.keys(edit).length || Object.keys(add).length) await env.MEDIA.put('text:' + page, JSON.stringify({ edit, add }));
+    else await env.MEDIA.delete('text:' + page);
+    return json({ ok: true });
+  }
+  if (path === '/logo' && m === 'GET') return json({ logo: await env.MEDIA.get('logo') });
+  if (path === '/logo' && m === 'POST') {
+    const file = (await req.formData()).get('file');
+    if (!file || typeof file === 'string') fail(400, 'no_file');
+    if (file.size > 1024 * 1024) fail(413, 'logo_too_big');
+    const bytes = await file.arrayBuffer();
+    if (hex(bytes.slice(0, 8)) !== '89504e470d0a1a0a') fail(400, 'unsupported_logo');
+    const id = crypto.randomUUID();
+    await env.MEDIA.put('f:' + id, bytes, { metadata: { mime: 'image/png' } });
+    await env.MEDIA.put('logo', id);
+    return json({ ok: true, logo: id });
+  }
+  if (path === '/logo' && m === 'DELETE') {
+    await env.MEDIA.delete('logo');
+    return json({ ok: true });
+  }
+
   if (path === '/items' && m === 'GET') {
     const [items, hidden, originals] = await Promise.all([kvJson(env, 'items', []), kvJson(env, 'hidden', []), originalPhotos(ctx)]);
     return json({ items, hidden, originals, cats: CATS });
@@ -171,6 +251,12 @@ async function api(ctx, url) {
   }
   fail(404, 'not_found');
 }
+// The editable text of one page, read from the original file.
+async function textFields(ctx, page) {
+  if (page !== 'shared' && !Object.hasOwn(PAGES, page)) fail(404, 'not_found');
+  const res = await ctx.env.ASSETS.fetch(new URL(page === 'shared' ? '/' : page, ctx.request.url));
+  return scan(await res.text()).filter(f => f.shared === (page === 'shared'));
+}
 async function authed(req, env) {
   const t = cookie(req, 'abw_admin');
   if (!t || !/^[0-9a-f]{64}$/.test(t)) return false;
@@ -205,8 +291,7 @@ async function originalPhotos(ctx) {
   const html = await res.text();
   return [...html.matchAll(/<figure[^>]*>\s*<img src="([^"]+)" data-full="([^"]+)" alt="([^"]*)"/g)].map(m => ({ sm: m[1], src: m[2], alt: m[3] }));
 }
-async function gallery(ctx) {
-  const res = await ctx.next();
+async function gallery(ctx, res) {
   if (!ctx.env.MEDIA || res.status !== 200 || !(res.headers.get('content-type') || '').includes('text/html')) return res;
   const [items, hidden] = await Promise.all([kvJson(ctx.env, 'items', []), kvJson(ctx.env, 'hidden', [])]);
   if (!items.length && !hidden.length) return res;
@@ -262,11 +347,17 @@ button:disabled{opacity:.6;cursor:wait}
 .tag{display:inline-block;background:#efe6de;border-radius:20px;padding:2px 10px;font-size:12px}
 .prog{height:8px;background:#efe6de;border-radius:8px;overflow:hidden;margin-top:12px;display:none}.prog i{display:block;height:100%;width:0;background:#a8432a;transition:width .2s}
 .muted{color:#7a6a5e;font-size:14px}
-</style></head><body><header><b>Art Brickwork · Admin</b><span id="hd"></span></header><main id="app"><p class="muted">Loading…</p></main>
+.tabs{max-width:1100px;margin:18px auto 0;padding:0 16px;display:flex;gap:8px}.tabs[hidden]{display:none}.tabs button{background:#efe6de;color:#2a211c}.tabs button.on{background:#a8432a;color:#fff}
+textarea{width:100%;padding:12px;border:1px solid #d9cfc6;border-radius:10px;font:inherit;background:#fff;resize:vertical}
+.tf{border-top:1px solid #efe6de;padding:12px 0}.tf label{margin-top:0}.tf textarea.changed{border-color:#a8432a;background:#fff8f4}
+.tf .acts{display:flex;gap:14px;flex-wrap:wrap;margin-top:6px}button.link{background:none;color:#a8432a;padding:0;font-size:13px;text-decoration:underline}
+.savebar{position:sticky;bottom:0;background:#fff;border-radius:14px;box-shadow:0 -2px 14px #0000001f;padding:12px 16px;display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+.logobox{width:104px;height:104px;object-fit:contain;border-radius:20px;border:1px solid #d9cfc6;background:#fff}
+</style></head><body><header><b>Art Brickwork · Admin</b><span id="hd"></span></header><nav class="tabs" id="tabs" hidden><button data-tab="photos" class="on">Photos</button><button data-tab="text">Text</button><button data-tab="logo">Logo</button></nav><main id="app"><p class="muted">Loading…</p></main>
 <script>
 const $=s=>document.querySelector(s), app=$('#app');
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const MSG={wrong_login:'Wrong email or password.',too_many_attempts:'Too many attempts. Try again in 15 minutes.',invalid_setup_link:'This setup link is not valid or was already used.',weak_password:'Password must be at least 10 characters.',invalid_email:'Please enter a valid email.',file_too_big:'File is too big (photos max 8 MB, videos max 24 MB).',video_format:'Video must be MP4, WebM or MOV.',unsupported_file:'Only photos and videos can be uploaded.',storage_not_connected:'Storage is not connected yet.',login_required:'Please log in again.'};
+const MSG={wrong_login:'Wrong email or password.',too_many_attempts:'Too many attempts. Try again in 15 minutes.',invalid_setup_link:'This setup link is not valid or was already used.',weak_password:'Password must be at least 10 characters.',invalid_email:'Please enter a valid email.',file_too_big:'File is too big (photos max 8 MB, videos max 24 MB).',video_format:'Video must be MP4, WebM or MOV.',unsupported_file:'Only photos and videos can be uploaded.',storage_not_connected:'Storage is not connected yet.',login_required:'Please log in again.',text_changed:'The page has changed since you opened it. Please reload and try again.',logo_too_big:'The logo file is too big.',unsupported_logo:'Please choose a PNG, JPG or WebP image.'};
 async function api(p,o={}){const r=await fetch('/api/admin'+p,{method:o.method||((o.body||o.json!==undefined)?'POST':'GET'),headers:{'x-abw':'1',...(o.json!==undefined?{'content-type':'application/json'}:{})},body:o.json!==undefined?JSON.stringify(o.json):o.body,credentials:'same-origin'});
  const d=await r.json().catch(()=>({}));if(!r.ok){const e=new Error(MSG[d.error]||d.error||('Error '+r.status));e.code=d.error;throw e}return d}
 async function start(){
@@ -281,12 +372,14 @@ function setupView(token){
   try{await api('/setup',{json:{token,email:f.email,password:f.password}});history.replaceState(null,'',location.pathname);loginView(true,f.email,'Account created. Please log in.')}catch(x){$('#err').textContent=x.message}};
 }
 function loginView(has,email='',note=''){
+ $('#tabs').hidden=true;dirty=false;
  app.innerHTML='<div class="card auth"><h1>Admin login</h1>'+(has?'':'<p class="muted">No admin account yet. Use the setup link you received.</p>')+(note?'<p class="ok">'+esc(note)+'</p>':'')+'<form id="f"><label>Email<input name="email" type="email" required autocomplete="username" value="'+esc(email)+'"></label><label>Password<input name="password" type="password" required autocomplete="current-password"></label><br><button>Log in</button><div class="err" id="err"></div></form></div>';
  $('#f').onsubmit=async e=>{e.preventDefault();const b=e.target.querySelector('button');b.disabled=true;try{await api('/login',{json:Object.fromEntries(new FormData(e.target))});dash()}catch(x){$('#err').textContent=x.message}finally{b.disabled=false}};
 }
 let D;
 async function dash(){
  D=await api('/items');
+ setTab('photos');
  $('#hd').innerHTML='<a href="/our-work" target="_blank">View gallery ↗</a> &nbsp; <button class="ghost" id="lo" style="padding:8px 12px">Log out</button>';
  $('#lo').onclick=async()=>{await api('/logout',{json:{}});$('#hd').innerHTML='';loginView(true)};
  const opts=Object.entries(D.cats).map(([k,v])=>'<option value="'+k+'">'+esc(v)+'</option>').join('');
@@ -310,5 +403,48 @@ async function upload(files){
   await send(fd,p=>bar.style.width=((n+p)/files.length*100)+'%')}catch(x){err.textContent=x.message}}
  bar.style.width='100%';setTimeout(dash,400);
 }
+/* tabs, text editor and logo */
+let dirty=false,textPage='/';
+function setTab(name){$('#tabs').hidden=false;dirty=false;document.querySelectorAll('[data-tab]').forEach(b=>b.classList.toggle('on',b.dataset.tab===name))}
+const leave=()=>!dirty||confirm('You have unsaved text changes. Leave without saving?');
+const showError=e=>{if(e.code==='login_required')return loginView(true);app.innerHTML='<div class="card"><p class="err">'+esc(e.message)+'</p></div>'};
+document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{if(!leave())return;dirty=false;const t=b.dataset.tab;(t==='photos'?dash():t==='text'?textView(textPage):logoView()).catch(showError)});
+window.addEventListener('beforeunload',e=>{if(dirty){e.preventDefault();e.returnValue=''}});
+const KIND={h1:'Main heading',h2:'Heading',h3:'Small heading',h4:'Small heading',p:'Paragraph',li:'List item',a:'Button or link',button:'Button',summary:'Question',figcaption:'Photo caption',small:'Small text',cite:'Client name'};
+async function textView(page,note){
+ const d=await api('/text?page='+encodeURIComponent(page));textPage=page;setTab('text');
+ const opts=Object.entries(d.pages).map(([k,v])=>'<option value="'+esc(k)+'"'+(k===page?' selected':'')+'>'+esc(v)+'</option>').join('');
+ const groups=[];d.fields.forEach((f,i)=>{let g=groups[groups.length-1];if(!g||g.name!==f.group){g={name:f.group,html:''};groups.push(g)}
+  g.html+='<div class="tf" data-i="'+i+'"><label>'+esc(KIND[f.tag]||'Text')+'<textarea class="val'+(f.value!==f.original?' changed':'')+'" lang="en-GB" spellcheck="true" maxlength="2000" rows="'+Math.min(6,Math.ceil((f.value.length+1)/80))+'">'+esc(f.value)+'</textarea></label>'
+  +'<div class="acts"><button type="button" class="link restore"'+(f.value===f.original?' hidden':'')+'>Restore original</button>'+(f.canAdd?'<button type="button" class="link more"'+(f.add?' hidden':'')+'>+ Add paragraph below</button>':'')+'</div>'
+  +(f.canAdd?'<label class="extra"'+(f.add?'':' hidden')+'>Added paragraph (leave a blank line to start another; clear the box to remove)<textarea class="add" lang="en-GB" spellcheck="true" maxlength="5000" rows="3">'+esc(f.add)+'</textarea></label>':'')+'</div>'});
+ app.innerHTML='<div class="card"><h2>Edit website text</h2><label>Page<select id="page">'+opts+'</select></label><p class="muted">Change the wording, then press Save. Changes can take about a minute to appear on the website.</p></div>'
+  +groups.map(g=>'<div class="card"><h2>'+esc(g.name)+'</h2>'+g.html+'</div>').join('')
+  +'<div class="savebar"><button id="save" disabled>Save changes</button><a href="'+(page==='shared'?'/':page)+'" target="_blank">View page ↗</a><span id="msg" class="ok">'+esc(note||'')+'</span></div>';
+ const changed=new Set(),touch=box=>{changed.add(+box.dataset.i);dirty=true;$('#save').disabled=false;$('#msg').textContent=''};
+ $('#page').onchange=e=>{if(!leave()){e.target.value=page;return}dirty=false;textView(e.target.value).catch(showError)};
+ document.querySelectorAll('.tf').forEach(box=>{const f=d.fields[+box.dataset.i],val=box.querySelector('.val'),restore=box.querySelector('.restore'),more=box.querySelector('.more');
+  box.oninput=()=>{touch(box);restore.hidden=val.value===f.original;val.classList.toggle('changed',val.value!==f.original)};
+  restore.onclick=()=>{val.value=f.original;box.oninput()};
+  if(more)more.onclick=()=>{more.hidden=true;const x=box.querySelector('.extra');x.hidden=false;x.querySelector('textarea').focus()}});
+ $('#save').onclick=async()=>{const values={};changed.forEach(i=>{const box=document.querySelector('.tf[data-i="'+i+'"]'),a=box.querySelector('.add');values[d.fields[i].key]={value:box.querySelector('.val').value,add:a?a.value:''}});
+  const b=$('#save'),msg=$('#msg');b.disabled=true;msg.className='muted';msg.textContent='Saving…';
+  try{await api('/text',{json:{page,values}});dirty=false;changed.clear();msg.className='ok';msg.textContent='Saved. It can take about a minute to appear on the website.'}
+  catch(x){b.disabled=false;msg.className='err';msg.textContent=x.message}};
+}
+async function logoView(note){
+ const d=await api('/logo');setTab('logo');
+ const current=d.logo?'/media/'+d.logo:'/assets/img/logo-badge.png';
+ app.innerHTML='<div class="card"><h2>Website logo</h2><p class="muted">The small square logo at the top and bottom of every page. A square image works best. The company name beside it is edited under Text.</p>'
+  +'<img class="logobox" id="prev" src="'+current+'" alt="Current logo"><p class="muted" id="state">'+(d.logo?'Your uploaded logo is in use.':'The original logo is in use.')+'</p>'
+  +'<label>Choose a new logo (PNG, JPG or WebP)<input type="file" id="lf" accept="image/png,image/jpeg,image/webp"></label><br>'
+  +'<button id="lsave" disabled>Save new logo</button> '+(d.logo?'<button class="ghost" id="lreset">Restore original logo</button>':'')+'<div class="err" id="lerr"></div><p class="ok">'+esc(note||'')+'</p></div>';
+ let blob;const err=$('#lerr');
+ $('#lf').onchange=async e=>{err.textContent='';$('#lsave').disabled=true;const f=e.target.files[0];if(!f)return;
+  try{if(!['image/png','image/jpeg','image/webp'].includes(f.type))throw new Error(MSG.unsupported_logo);blob=await toPng(f,256);$('#prev').src=URL.createObjectURL(blob);$('#state').textContent='Preview – not saved yet.';$('#lsave').disabled=false}catch(x){err.textContent=x.message}};
+ $('#lsave').onclick=async()=>{$('#lsave').disabled=true;try{const fd=new FormData();fd.append('file',blob,'logo.png');await api('/logo',{body:fd});await logoView('Logo saved. It can take about a minute to appear on the website.')}catch(x){err.textContent=x.message;$('#lsave').disabled=false}};
+ if(d.logo)$('#lreset').onclick=async()=>{try{await api('/logo',{method:'DELETE'});await logoView('Original logo restored.')}catch(x){err.textContent=x.message}};
+}
+function toPng(file,max){return new Promise((res,rej)=>{const img=new Image();img.onload=()=>{const s=Math.min(1,max/Math.max(img.width,img.height));const c=document.createElement('canvas');c.width=Math.max(1,Math.round(img.width*s));c.height=Math.max(1,Math.round(img.height*s));c.getContext('2d').drawImage(img,0,0,c.width,c.height);c.toBlob(b=>b?res(b):rej(new Error('Could not read this image.')),'image/png');URL.revokeObjectURL(img.src)};img.onerror=()=>rej(new Error('Could not read this image.'));img.src=URL.createObjectURL(file)})}
 start().catch(e=>app.innerHTML='<div class="card"><p class="err">'+esc(e.message)+'</p></div>');
 </script></body></html>`;
