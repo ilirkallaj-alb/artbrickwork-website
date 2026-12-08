@@ -441,7 +441,7 @@ async function logoView(note){
   +'<button id="lsave" disabled>Save new logo</button> '+(d.logo?'<button class="ghost" id="lreset">Restore original logo</button>':'')+'<div class="err" id="lerr"></div><p class="ok">'+esc(note||'')+'</p></div>';
  let blob;const err=$('#lerr');
  $('#lf').onchange=async e=>{err.textContent='';$('#lsave').disabled=true;const f=e.target.files[0];if(!f)return;
-  try{if(!/^image\/(png|jpeg|webp)$/.test(f.type))throw new Error(MSG.unsupported_logo);blob=await toPng(f,256);$('#prev').src=URL.createObjectURL(blob);$('#state').textContent='Preview – not saved yet.';$('#lsave').disabled=false}catch(x){err.textContent=x.message}};
+  try{if(!['image/png','image/jpeg','image/webp'].includes(f.type))throw new Error(MSG.unsupported_logo);blob=await toPng(f,256);$('#prev').src=URL.createObjectURL(blob);$('#state').textContent='Preview – not saved yet.';$('#lsave').disabled=false}catch(x){err.textContent=x.message}};
  $('#lsave').onclick=async()=>{$('#lsave').disabled=true;try{const fd=new FormData();fd.append('file',blob,'logo.png');await api('/logo',{body:fd});await logoView('Logo saved. It can take about a minute to appear on the website.')}catch(x){err.textContent=x.message;$('#lsave').disabled=false}};
  if(d.logo)$('#lreset').onclick=async()=>{try{await api('/logo',{method:'DELETE'});await logoView('Original logo restored.')}catch(x){err.textContent=x.message}};
 }
